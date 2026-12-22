@@ -1744,6 +1744,35 @@ internal static class Program
                 Assert(!gates.ContainsKey("toggle"), "rebinding to a key-based shortcut must drop the gate");
             });
 
+            Run("Esc is kept from the focused app only while it cancels something", () =>
+            {
+                const int Esc = 0x1B;
+                using var service = new KeyboardShortcutService();
+                var hookField = typeof(KeyboardShortcutService).GetField(
+                    "_hook", BindingFlags.NonPublic | BindingFlags.Instance)
+                    ?? throw new InvalidOperationException("KeyboardShortcutService._hook is gone");
+                var hook = (LowLevelKeyboardHook)hookField.GetValue(service)!;
+                bool Down(int vk) => hook.HandleKeyEvent(LowLevelKeyboardHook.WM_KEYDOWN, vk, 0, IntPtr.Zero);
+                bool Up(int vk) => hook.HandleKeyEvent(LowLevelKeyboardHook.WM_KEYUP, vk, 0, IntPtr.Zero);
+
+                bool recording = false;
+                service.IsShortcutLive = name => name == "cancel" && recording;
+                Assert(service.RegisterShortcut("cancel", KeyboardShortcut.FromPersistedString("Esc")).IsSuccess,
+                    "bare Esc registers through the hook");
+
+                Assert(!Down(Esc) && !Up(Esc), "idle: Esc must reach the focused app");
+
+                recording = true;
+                Assert(!Down(0x41) && !Up(0x41), "recording: other keys must reach the focused app");
+                Assert(Down(Esc), "recording: Esc must be swallowed");
+                // Cancelling ends the recording and resets key state while Esc is still held.
+                recording = false;
+                service.ResetKeyboardState();
+                Assert(Down(Esc), "an auto-repeat of the Esc that cancelled must be swallowed");
+                Assert(Up(Esc), "the key-up of a swallowed Esc must be swallowed");
+                Assert(!Down(Esc) && !Up(Esc), "the next Esc must reach the focused app again");
+            });
+
             Run("Windows application-context seam preserves portable fields", () =>
             {
                 var windows = new Services.ApplicationContext

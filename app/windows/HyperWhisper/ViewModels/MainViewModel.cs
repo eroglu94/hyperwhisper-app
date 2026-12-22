@@ -1003,6 +1003,9 @@ public partial class MainViewModel : ViewModelBase
 
     private void InitializeShortcuts()
     {
+        // The same test HandleShortcutPressedAsync makes before it cancels, so the key
+        // is taken from the focused app exactly when it cancels something here.
+        _shortcutService.IsShortcutLive = name => name == "cancel" && (IsRecording || IsTranscribing);
         _shortcutService.ShortcutPressed += OnShortcutPressed;
         _shortcutService.ShortcutReleased += OnShortcutReleased;
         _settingsService.SettingsChanged += OnSettingsChanged;

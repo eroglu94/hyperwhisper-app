@@ -87,6 +87,23 @@ public sealed class KeyboardShortcutService : IDisposable, PlatformContracts.IGl
     /// </summary>
     private readonly HashSet<int> _suppressedKeyDowns = new();
 
+    /// <summary>
+    /// Bare keys (Esc) this hook took for a live shortcut and that have not come
+    /// up yet. Their auto-repeats and their key-up are swallowed too. Not cleared
+    /// by <see cref="ResetKeyboardState"/>: cancelling a recording calls that while
+    /// Esc is still held, and the next auto-repeat would reach the focused app.
+    /// </summary>
+    private readonly HashSet<int> _consumedBareKeys = new();
+
+    /// <summary>
+    /// Answers "would this named shortcut do something right now?". A bare-key
+    /// shortcut (Esc) is swallowed only while the answer is true, so Esc cancels
+    /// the recording without also reaching the focused app, and keeps its normal
+    /// meaning everywhere the rest of the time. Null means never swallow.
+    /// Called inside the keyboard hook, on the UI thread: it must be fast.
+    /// </summary>
+    internal Func<string, bool>? IsShortcutLive { get; set; }
+
     private readonly LowLevelKeyboardHook _hook;
 
     private HwndSource? _hwndSource;
@@ -292,7 +309,8 @@ public sealed class KeyboardShortcutService : IDisposable, PlatformContracts.IGl
         // This includes:
         // - Multi-modifier shortcuts like Ctrl+Win (RegisterHotKey requires a non-modifier key)
         // - Bare keys like Esc/F1/etc. with no modifiers (RegisterHotKey would reserve the key globally
-        //   and suppress normal behavior in other apps, e.g., Esc no longer closing dialogs)
+        //   and suppress normal behavior in other apps, e.g., Esc no longer closing dialogs).
+        //   The hook swallows a bare key only while its shortcut is live (IsShortcutLive).
         bool requiresHookOnly = RequiresHookOnly(shortcut);
         if (requiresHookOnly)
         {
@@ -363,6 +381,7 @@ public sealed class KeyboardShortcutService : IDisposable, PlatformContracts.IGl
         _activeShortcuts.Clear();
         _hook.ClearPressedKeys();
         _suppressedKeyDowns.Clear();
+        _consumedBareKeys.Clear();
         _lastRegistrationResults.Clear();
     }
 
@@ -415,7 +434,16 @@ public sealed class KeyboardShortcutService : IDisposable, PlatformContracts.IGl
         if (isKeyDown)
         {
             DropKeysNoLongerDown(exceptVk: vkCode);
+            // Decided before EvaluateShortcuts: its handlers can end the recording,
+            // and the key that ended it is still ours.
+            bool consumeBareKey = _consumedBareKeys.Contains(vkCode)
+                || MatchesLiveBareKeyShortcut(vkCode);
             EvaluateShortcuts(justPressedVk: vkCode);
+            if (consumeBareKey)
+            {
+                _consumedBareKeys.Add(vkCode);
+                return true;
+            }
             if (ShouldSuppressMatchedWinShortcutKeyDown(vkCode))
             {
                 _suppressedKeyDowns.Add(vkCode);
@@ -426,8 +454,10 @@ public sealed class KeyboardShortcutService : IDisposable, PlatformContracts.IGl
         else
         {
             _suppressedKeyDowns.Remove(vkCode);
+            bool consumedBareKey = _consumedBareKeys.Remove(vkCode);
             DropKeysNoLongerDown(exceptVk: -1);
             EvaluateShortcuts(justReleasedVk: vkCode);
+            return consumedBareKey;
         }
         return false;
     }
@@ -449,6 +479,8 @@ public sealed class KeyboardShortcutService : IDisposable, PlatformContracts.IGl
         foreach (var vk in KeysNoLongerDown(
                      _hook.PressedKeys, exceptVk, _suppressedKeyDowns, IsKeyPhysicallyDown))
         {
+            // Windows never saw this key go down either, so it always reads as up.
+            if (_consumedBareKeys.Contains(vk)) continue;
             _hook.ForgetKey(vk);
         }
     }
@@ -578,7 +610,8 @@ public sealed class KeyboardShortcutService : IDisposable, PlatformContracts.IGl
             // is not updated until after the hook chain completes (see PushToTalkMonitor docs).
             // Without this skip, bare-key shortcuts like Esc fail because GetAsyncKeyState
             // returns "not pressed" for the key that is actively being pressed.
-            if (vk != justPressedVk && !IsKeyPhysicallyDown(vk))
+            // A key this hook consumed always reads as up, so it is skipped too.
+            if (vk != justPressedVk && !_consumedBareKeys.Contains(vk) && !IsKeyPhysicallyDown(vk))
             {
                 _hook.ForgetKey(vk);
                 return false;
@@ -615,6 +648,25 @@ public sealed class KeyboardShortcutService : IDisposable, PlatformContracts.IGl
             if (!shortcut.Win || !RequiresHookOnly(shortcut)) continue;
             if (!ShortcutContainsVirtualKey(shortcut, justPressedVk)) continue;
             if (IsShortcutPressedExact(shortcut, justPressedVk)) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="justPressedVk"/> is the whole of a bare-key shortcut
+    /// (Esc, F5) whose action would run right now. The match is exact, so
+    /// Ctrl+Shift+Esc still opens Task Manager during a recording.
+    /// </summary>
+    private bool MatchesLiveBareKeyShortcut(int justPressedVk)
+    {
+        if (IsShortcutLive is not { } isLive) return false;
+
+        foreach (var (name, shortcut) in _shortcuts)
+        {
+            if (shortcut.Key is not { } key || HasAnyModifier(shortcut)) continue;
+            if (KeyInterop.VirtualKeyFromKey(key) != justPressedVk) continue;
+            if (IsShortcutPressedExact(shortcut, justPressedVk) && isLive(name)) return true;
         }
 
         return false;
